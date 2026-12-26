@@ -19,6 +19,556 @@ fn lattice(x: i32, y: i32, seed: u32) -> f32 {
   // WGSL only guarantees division to 2.5 ULP. See the Rust twin.
   return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
+// Reading the sky-view table. Prepended to every shader that needs sky light,
+// so there is exactly one copy of the coordinate mapping — the table's
+// producer (`atmosphere.wgsl`) and its consumers must agree exactly, and the
+// failure mode of not agreeing is a sky that is subtly wrong everywhere with
+// nothing obviously broken to point at.
+//
+// The texture is passed in rather than referenced by name because each shader
+// binds it at a different index.
+
+const SKYVIEW_PI: f32 = 3.14159265;
+/// Model radiance → display. The model's unit is "sun irradiance = 1", in
+/// which a clear zenith lands near 0.03.
+const SKY_EXPOSURE: f32 = 9.0;
+
+fn skyview_uv(dir: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    var forward = sun - up * sun.y;
+    if (length(forward) < 1e-4) {
+        forward = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    forward = normalize(forward);
+    let side = cross(up, forward);
+    let flat_d = dir - up * dir.y;
+    var azimuth = 0.0;
+    if (length(flat_d) > 1e-5) {
+        let f = normalize(flat_d);
+        azimuth = atan2(abs(dot(f, side)), dot(f, forward));
+    }
+    // Square-root warp about the horizon: that is where all the variation is,
+    // and a linear axis spends most of its resolution on empty blue.
+    let cos_view = clamp(dir.y, -1.0, 1.0);
+    let s = sign(cos_view) * sqrt(abs(cos_view));
+    return vec2<f32>(clamp(azimuth / SKYVIEW_PI, 0.0, 1.0), clamp(s * 0.5 + 0.5, 0.0, 1.0));
+}
+
+fn sample_skyview(tex: texture_2d<f32>, dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+    let uv = skyview_uv(dir, sun);
+    let dim = vec2<f32>(textureDimensions(tex));
+    let p = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * (dim - 1.0);
+    let i = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let last = vec2<i32>(dim) - vec2<i32>(1);
+    let a = clamp(i, vec2<i32>(0), last);
+    let b = clamp(i + vec2<i32>(1), vec2<i32>(0), last);
+    let t00 = textureLoad(tex, vec2<i32>(a.x, a.y), 0).rgb;
+    let t10 = textureLoad(tex, vec2<i32>(b.x, a.y), 0).rgb;
+    let t01 = textureLoad(tex, vec2<i32>(a.x, b.y), 0).rgb;
+    let t11 = textureLoad(tex, vec2<i32>(b.x, b.y), 0).rgb;
+    return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+}
+
+/// Sky light arriving at a surface facing `n`.
+///
+/// One table read, in the direction the surface faces. It is not a cosine-
+/// weighted integral over the hemisphere — that would want a second table —
+/// but it carries the thing the hemisphere lerp it replaces could not: the sky
+/// is *brighter towards the sun*, so a slope facing the sunset is lit warm and
+/// the one behind it is lit blue, which is most of what makes late light look
+/// like late light.
+fn sky_light(tex: texture_2d<f32>, n: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+    // Tilted up: a surface sees the sky above its own plane, not the sliver
+    // along it, and sampling exactly along the normal of a vertical wall reads
+    // the horizon band, which is the brightest part of the sky.
+    let d = normalize(n + vec3<f32>(0.0, 0.55, 0.0));
+    return sample_skyview(tex, d, sun) * SKY_EXPOSURE;
+}
+// Everything between the eye and the ground, and everything behind it: the
+// dome with what hangs in it, clouds and their shadows, mist, and falling
+// weather. Prepended to every shader that draws the world, the final renderer
+// included, so the live view and the render cannot disagree about where the
+// moon is. Needs skyview.wgsl.
+//
+// The environment table is passed in because each shader binds it at a
+// different index. Its texels, from `Renderer::write_environment`:
+//   12 mist, mist height, ambient, sun size
+//   13 stars, moon, aurora, rainbow
+//   14 halo, high clouds, cloud shadows, snow cover
+//   15 rain, snow
+//   16 what the palette does to its plants (rgb)
+//
+// NB strict-WGSL: parenthesize '*' mixed with '^' (Dawn rejects otherwise).
+
+fn env_at(env: texture_2d<f32>, i: i32) -> vec4<f32> {
+    return textureLoad(env, vec2<i32>(i, 0), 0);
+}
+
+fn cloud_hash(p: vec2<i32>) -> f32 {
+    var h: u32 = (bitcast<u32>(p.x) * 0x8da6b343u) ^ (bitcast<u32>(p.y) * 0xd8163841u);
+    h ^= h >> 13u;
+    h *= 0x7feb352du;
+    h ^= h >> 16u;
+    return f32(h & 0x00ffffffu) / f32(0x01000000u);
+}
+
+fn cloud_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(cloud_hash(i), cloud_hash(i + vec2<i32>(1, 0)), u.x),
+        mix(cloud_hash(i + vec2<i32>(0, 1)), cloud_hash(i + vec2<i32>(1, 1)), u.x), u.y);
+}
+
+// How much cloud there is at a point of the layer. `c` is env texel 5:
+// time, coverage, scale, softness.
+fn cloud_cover(uv: vec2<f32>, c: vec4<f32>) -> f32 {
+    let softness = max(c.w, 0.02);
+    var amp = 0.55;
+    var freq = 1.0;
+    var n = 0.0;
+    for (var o = 0; o < 4; o++) {
+        n += amp * cloud_noise(uv * freq + f32(o) * 17.0);
+        amp *= 0.5;
+        freq *= 2.1;
+    }
+    return smoothstep(1.0 - c.y - softness, 1.0 - c.y + softness, n);
+}
+
+fn cloud_drift(t: f32) -> vec2<f32> {
+    return vec2<f32>(t * 0.008, t * 0.003);
+}
+
+// How much sun gets past the clouds to a point. The layer is seen as if it
+// were endless, but the map is two units across, so the shadows use their own
+// scale: one that puts a few of them on it.
+fn cloud_light(env: texture_2d<f32>, p: vec3<f32>, t: f32) -> f32 {
+    let amount = env_at(env, 14).z;
+    if (amount <= 0.0) { return 1.0; }
+    let c = env_at(env, 5);
+    let s = normalize(env_at(env, 0).xyz);
+    let along = p.xz - s.xz / max(s.y, 0.15) * p.y;
+    let uv = along * 1.3 * max(c.z, 0.05) + cloud_drift(t) * 4.0;
+    return 1.0 - amount * 0.85 * cloud_cover(uv, c);
+}
+
+// Snow lying on a surface that faces `up` (its normal's y).
+fn snow_on(env: texture_2d<f32>, up: f32, p: vec3<f32>) -> f32 {
+    let cover = env_at(env, 14).w;
+    let sea = env_at(env, 6);
+    if (cover <= 0.0 || (sea.y >= 0.0 && p.y < sea.y * sea.w)) { return 0.0; }
+    let patchy = cloud_noise(p.xz * 9.0) * 0.65 + cloud_noise(p.xz * 31.0) * 0.35;
+    let need = mix(1.04, 0.42, cover) + (patchy - 0.5) * 0.22;
+    return smoothstep(need - 0.07, need + 0.07, up) * smoothstep(0.0, 0.1, cover);
+}
+const SNOW: vec3<f32> = vec3<f32>(0.78, 0.83, 0.90);
+
+// ---- mist -----------------------------------------------------------------
+// Fog whose density falls off with height, integrated exactly along the ray.
+fn mist_kept(env: texture_2d<f32>, eye: vec3<f32>, dir: vec3<f32>, len: f32, t: f32) -> f32 {
+    let e = env_at(env, 12);
+    if (e.x <= 0.0) { return 1.0; }
+    let sea = env_at(env, 6);
+    let base = max(sea.y, 0.0) * sea.w;
+    let h = max(e.y, 0.01);
+    let y0 = max(eye.y - base, 0.0);
+    let x = clamp(dir.y * len / h, -40.0, 40.0);
+    var run = len;
+    if (abs(x) > 1e-3) {
+        run = len * (1.0 - exp(-x)) / x;
+    }
+    // Banks, drifting. One look, at the far end: enough to stop it being flat.
+    let q = eye.xz + dir.xz * min(len, 6.0);
+    // Not on the sky, where that end is the same for a whole column of pixels.
+    let bank = 1.0 + (cloud_noise(q * 3.1 + vec2<f32>(t * 0.05, t * 0.02)) - 0.5)
+        * 0.9 * (1.0 - smoothstep(3.0, 7.0, len));
+    return exp(-3.5 * e.x * bank * exp(-y0 / h) * run);
+}
+
+fn mist_color(env: texture_2d<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let s = env_at(env, 0);
+    let toward = max(dot(dir, normalize(s.xyz)), 1e-4);
+    let day = smoothstep(-0.1, 0.05, normalize(s.xyz).y);
+    return env_at(env, 1).rgb
+        + env_at(env, 4).rgb * (s.w * day * (0.05 + 0.35 * pow(toward, 6.0)));
+}
+
+// A colour seen at `p` from `eye`, with the mist between them.
+fn through_mist(env: texture_2d<f32>, color: vec3<f32>, eye: vec3<f32>, p: vec3<f32>, t: f32) -> vec3<f32> {
+    let to = p - eye;
+    let len = max(length(to), 1e-5);
+    let dir = to / len;
+    return mix(mist_color(env, dir), color, mist_kept(env, eye, dir, len, t));
+}
+
+// Light from the whole sky on a surface facing `n`: the air's own, and what
+// the night has instead.
+fn air_light(env: texture_2d<f32>, table: texture_2d<f32>, n: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let e = env_at(env, 13);
+    let night = select(1.0 - smoothstep(-0.12, 0.05, s.y), 1.0, moon_is_light(env_at(env, 0)));
+    let glow = vec3<f32>(0.020, 0.024, 0.034) * e.x + vec3<f32>(0.085, 0.10, 0.14) * e.y
+        + vec3<f32>(0.03, 0.22, 0.12) * e.z;
+    return (sky_light(table, n, s) + glow * (night * (0.65 + 0.35 * n.y))) * env_at(env, 12).z;
+}
+
+// ---- things in the sky ------------------------------------------------------
+fn star_light(d: vec3<f32>, t: f32) -> vec3<f32> {
+    // A grid on the cube round the eye: even enough, and no pole to pinch at.
+    let a = abs(d);
+    var uv = vec2<f32>(d.y, d.z) / a.x;
+    var face = select(0, 1, d.x > 0.0);
+    if (a.y >= a.x && a.y >= a.z) {
+        uv = vec2<f32>(d.x, d.z) / a.y;
+        face = 2;
+    } else if (a.z > a.x) {
+        uv = vec2<f32>(d.x, d.y) / a.z;
+        face = select(3, 4, d.z > 0.0);
+    }
+    let q = uv * 85.0;
+    let cell = vec2<i32>(floor(q)) + vec2<i32>(face * 977, face * 353);
+    let own = cloud_hash(cell);
+    if (own < 0.72) { return vec3<f32>(0.0); }
+    let at = vec2<f32>(cloud_hash(cell + vec2<i32>(51, 7)), cloud_hash(cell + vec2<i32>(13, 89))) * 0.7 + 0.15;
+    let off = length(fract(q) - at);
+    let big = (own - 0.72) / 0.28;
+    let bright = 0.18 + 1.6 * big * big * big * big;
+    let twinkle = 0.8 + 0.2 * sin(t * (2.0 + own * 5.0) + own * 80.0);
+    let hue = cloud_hash(cell + vec2<i32>(29, 31));
+    return mix(vec3<f32>(1.0, 0.82, 0.66), vec3<f32>(0.72, 0.84, 1.0), hue)
+        * (bright * twinkle * (1.0 - smoothstep(0.05, 0.10 + 0.10 * big, off)));
+}
+
+// A light this dim is not the sun, it is the moon, and the moon is then drawn
+// where the light comes from. Otherwise it stands across the sky from the sun.
+fn moon_is_light(sun: vec4<f32>) -> bool {
+    return sun.w < 0.2 && sun.y > 0.0;
+}
+
+// Colour and coverage.
+fn moon_disc(d: vec3<f32>, sun: vec4<f32>) -> vec4<f32> {
+    let s = normalize(sun.xyz);
+    var m = s;
+    if (!moon_is_light(sun)) {
+        m = normalize(vec3<f32>(-s.x, 0.0, -s.z) + vec3<f32>(0.0, 0.42, 1e-5));
+    }
+    let away = dot(d, m);
+    if (away < 0.96) { return vec4<f32>(0.0); }
+    let right = normalize(cross(vec3<f32>(0.0, 1.0, 1e-4), m));
+    let q = vec2<f32>(dot(d, right), dot(d, cross(m, right))) / 0.034;
+    let r2 = dot(q, q);
+    let disc = 1.0 - smoothstep(0.94, 1.02, r2);
+    let seas = smoothstep(0.42, 0.66, cloud_noise(q * 1.7 + 5.3) * 0.7 + cloud_noise(q * 5.1) * 0.3);
+    let limb = sqrt(max(1.0 - r2, 0.0));
+    let face = vec3<f32>(0.95, 0.94, 0.88) * (0.62 + 0.38 * limb) * mix(1.0, 0.62, seas);
+    let ring = vec3<f32>(0.50, 0.58, 0.72) * (0.22 * exp(-max(sqrt(r2) - 1.0, 0.0) * 0.75));
+    return vec4<f32>(mix(ring, face, disc), disc);
+}
+
+fn aurora_light(d: vec3<f32>, t: f32) -> vec3<f32> {
+    if (d.y < 0.04) { return vec3<f32>(0.0); }
+    var out = vec3<f32>(0.0);
+    // Sheets of light, thin in one direction, stacked upwards.
+    for (var i = 0; i < 14; i++) {
+        let k = (f32(i) + cloud_hash(vec2<i32>(d.xz * 700.0))) / 14.0;
+        let p = d.xz / (d.y + 0.12) * (0.75 + 0.55 * k);
+        let bend = cloud_noise(p * 0.9 + vec2<f32>(t * 0.03, 3.7)) * 2.6;
+        let fold = cloud_noise(vec2<f32>(p.x * 0.7 + bend, p.y * 1.9 - bend + t * 0.02) * 1.5);
+        let sheet = pow(max(1.0 - abs(fold * 2.0 - 1.0), 1e-4), 9.0);
+        let rays = 0.55 + 0.45 * cloud_noise(vec2<f32>((p.x + p.y) * 11.0, t * 0.25));
+        let tint = mix(vec3<f32>(0.10, 1.0, 0.42), vec3<f32>(0.55, 0.16, 0.85), smoothstep(0.25, 1.0, k));
+        out += tint * (sheet * rays * exp(-k * 2.2));
+    }
+    return out * 0.21 * smoothstep(0.04, 0.22, d.y);
+}
+
+fn rainbow_light(d: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let angle = degrees(acos(clamp(-dot(d, s), -1.0, 1.0)));
+    // Red outside at 42.4, violet inside at 40.6; the second bow is wider,
+    // fainter and the other way round.
+    let x = vec2<f32>((angle - 40.2) / 2.6, (53.6 - angle) / 3.4);
+    var out = vec3<f32>(0.0);
+    for (var i = 0; i < 2; i++) {
+        let v = select(x.y, x.x, i == 0);
+        let band = max(vec3<f32>(1.0) - abs(vec3<f32>(v) - vec3<f32>(0.80, 0.52, 0.22)) / vec3<f32>(0.26, 0.26, 0.28), vec3<f32>(0.0));
+        out += band * select(0.3, 1.0, i == 0);
+    }
+    // Rain sends light back inside the bow, which is why it looks brighter.
+    return out * 0.34 + vec3<f32>(0.05) * (1.0 - smoothstep(38.0, 41.0, angle));
+}
+
+// Everything behind the landscape, looking along `d` from `eye`. `disc` off
+// leaves the sun itself out, for a renderer that samples it separately.
+fn dome(env: texture_2d<f32>, table: texture_2d<f32>, eye: vec3<f32>, d: vec3<f32>, t: f32, disc: bool) -> vec3<f32> {
+    let sun = env_at(env, 0);
+    let s = normalize(sun.xyz);
+    let horizon = env_at(env, 2).rgb;
+    let sun_color = env_at(env, 4).rgb;
+    let clouds = env_at(env, 5);
+    let e12 = env_at(env, 12);
+    let e13 = env_at(env, 13);
+    let e14 = env_at(env, 14);
+
+    // Below the horizon the table is black, because the ray hits the planet,
+    // but the dome is what you see *behind* the ground and the sea, and what
+    // is there is the horizon sky. So the sample is clamped to the horizon.
+    let flat_d = normalize(vec3<f32>(d.x, max(d.y, 0.0), d.z) + vec3<f32>(0.0, 1e-6, 0.0));
+    var col = sample_skyview(table, flat_d, s) * SKY_EXPOSURE;
+
+    let above = smoothstep(-0.02, 0.10, d.y);
+    let dark = 1.0 - smoothstep(0.02, 0.30, max(col.r, max(col.g, col.b)));
+    var moon = vec4<f32>(0.0);
+    if (e13.y > 0.0) {
+        moon = moon_disc(d, sun) * (e13.y * above);
+    }
+    if (e13.x > 0.0 && dark > 0.0 && d.y > -0.02) {
+        col += star_light(d, t) * (e13.x * dark * above * (1.0 - moon.w));
+    }
+    if (e13.z > 0.0) {
+        col += aurora_light(d, t) * (e13.z * (0.25 + 0.75 * dark));
+    }
+    col += moon.rgb;
+
+    let toward = max(dot(d, s), 1e-8);
+    // Colour of a cloud: what lights it is the sun, when there is one.
+    let day = clamp(sun.w * 2.2, 0.0, 1.0) * mix(0.18, 1.0, smoothstep(-0.18, 0.02, s.y));
+    if (e14.y > 0.0 && d.y > 0.02) {
+        // Ice cloud, far above the rest and combed out by the wind.
+        let p = d.xz / (d.y + 0.05) * 0.30 + cloud_drift(t) * 0.4;
+        let q = vec2<f32>(p.x * 0.8 + p.y * 0.6, p.y * 0.8 - p.x * 0.6);
+        let bend = cloud_noise(q * 1.3) * 1.4;
+        let comb = cloud_noise(vec2<f32>(q.x * 1.6 + bend, q.y * 9.0 + bend * 3.0)) * 0.6
+            + cloud_noise(vec2<f32>(q.x * 4.3, q.y * 27.0 + bend * 5.0)) * 0.4;
+        let where_ = smoothstep(0.30, 0.75, cloud_noise(q * 0.9 + 9.0));
+        let veil = smoothstep(0.35, 0.85, comb) * where_ * e14.y * smoothstep(0.02, 0.18, d.y) * 0.75;
+        col = mix(col, (sun_color * 0.85 + 0.15) * max(day, 0.05), veil);
+    }
+
+    // The main layer: value noise on a virtual plane, wind-scrolled, faded out
+    // towards the horizon.
+    if (d.y > 0.02 && clouds.y > 0.01) {
+        let uv = d.xz / d.y * (0.35 * 0.8 * max(clouds.z, 0.05)) + cloud_drift(t);
+        let cover = cloud_cover(uv, clouds) * smoothstep(0.02, 0.15, d.y);
+        let lit = mix(horizon, sun_color * 0.9 + vec3<f32>(0.1), 0.6) * max(day, 0.08);
+        col = mix(col, lit, cover * 0.85);
+    }
+
+    if (e14.x > 0.0) {
+        // The 22 degree halo: sharp and reddish inside, fading outwards.
+        let angle = degrees(acos(min(toward, 1.0)));
+        let ring = smoothstep(vec3<f32>(20.6, 21.0, 21.4), vec3<f32>(22.0, 22.4, 22.8), vec3<f32>(angle))
+            * exp(-max(angle - 22.2, 0.0) * 0.42);
+        col += ring * sun_color * (e14.x * sun.w * day * 0.28 * above);
+    }
+    if (e13.w > 0.0 && s.y > 0.0) {
+        col += rainbow_light(d, s) * sun_color * (e13.w * sun.w * day * smoothstep(-0.12, 0.02, d.y));
+    }
+
+    // The disc, a tight glow and broad forward scatter.
+    if (!(e13.y > 0.0 && moon_is_light(sun))) {
+        var glow = pow(toward, 180.0) * 0.5 + pow(toward, 8.0) * 0.08;
+        if (disc) {
+            let size = max(e12.w, 0.05);
+            glow += smoothstep(1.0 - 0.0006 * size, 1.0 - 0.0001 * size, toward) * 3.0;
+        }
+        col += sun_color * sun.w * glow;
+    }
+
+    if (e12.x > 0.0) {
+        // To the ground if it is looking down, else as good as for ever.
+        let len = select(60.0, min(max(eye.y, 0.0) / max(-d.y, 1e-4), 60.0), d.y < 0.0);
+        col = mix(mist_color(env, d), col, mist_kept(env, eye, d, len, t));
+    }
+    return col;
+}
+
+// ---- falling weather --------------------------------------------------------
+// Drops and flakes on nested cylinders round the eye. Colour, and how much of
+// what is behind it is covered.
+fn weather(env: texture_2d<f32>, d: vec3<f32>, t: f32) -> vec4<f32> {
+    let e = env_at(env, 15);
+    if (e.x <= 0.0 && e.y <= 0.0) { return vec4<f32>(0.0); }
+    let around = atan2(d.x, d.z) / 6.2831853 + 0.5;
+    let up = d.y / max(length(d.xz), 0.2);
+    var cover = 0.0;
+    for (var i = 0; i < 5; i++) {
+        let k = f32(i);
+        if (e.x > 0.0) {
+            let across = floor(150.0 * pow(1.45, k));
+            let lean = up * 0.03 * across;
+            let u = around * across + lean;
+            let col = i32(floor(u));
+            let wrap = col - i32(across) * i32(floor(f32(col) / across));
+            let own = cloud_hash(vec2<i32>(wrap, i * 131));
+            let v = up * (2.2 + k * 0.7) + t * (5.0 + 2.0 * own) + own * 41.0;
+            let here = cloud_hash(vec2<i32>(wrap + i * 57, i32(floor(v))));
+            let thin = 1.0 - smoothstep(0.03, 0.10, abs(fract(u) - 0.5));
+            let long_ = smoothstep(0.0, 0.25, fract(v)) * (1.0 - smoothstep(0.30, 0.55, fract(v)));
+            cover += thin * long_ * step(1.0 - e.x * 0.75, here) * (0.34 - 0.04 * k);
+        }
+        if (e.y > 0.0) {
+            let across = floor(46.0 * pow(1.5, k));
+            let sway = sin(t * 0.7 + k * 2.1) * 0.25;
+            let q = vec2<f32>(around * across + sway, up * across / 6.2831853 + t * (0.9 + 0.25 * k));
+            let cell = vec2<i32>(floor(q));
+            let wrap = cell.x - i32(across) * i32(floor(f32(cell.x) / across));
+            let id = vec2<i32>(wrap + i * 211, cell.y);
+            let at = vec2<f32>(cloud_hash(id), cloud_hash(id + vec2<i32>(7, 91))) * 0.6 + 0.2;
+            let r = 0.05 + 0.08 * cloud_hash(id + vec2<i32>(37, 3));
+            let flake = 1.0 - smoothstep(r * 0.35, r, length(fract(q) - at));
+            cover += flake * step(1.0 - e.y * 0.85, cloud_hash(id + vec2<i32>(17, 53))) * (0.95 - 0.12 * k);
+        }
+    }
+    let s = env_at(env, 0);
+    let light = env_at(env, 1).rgb * 1.25 + env_at(env, 4).rgb * (s.w * 0.22) + vec3<f32>(0.02);
+    return vec4<f32>(light, clamp(cover, 0.0, 0.9));
+}
+// Object finishes (burysu-core/src/finish.rs), evaluated once and used twice:
+// prepended to both mesh.wgsl and trace.wgsl, so the live view and the final
+// render cannot disagree about where a vein of marble runs. Needs
+// lattice.wgsl.
+//
+// NB strict-WGSL: parenthesize '*' mixed with '^' (Dawn rejects otherwise).
+
+struct Finish {
+    a: vec4<f32>, // colour rgb, pattern id
+    b: vec4<f32>, // accent rgb, pattern scale
+    c: vec4<f32>, // metallic, roughness, transparency, ior
+    d: vec4<f32>, // bump, glow, selected, 1 = has a finish
+};
+
+fn finish_noise(p: vec3<f32>, seed: u32) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let x = i32(i.x);
+    let y = i32(i.y);
+    let s0 = seed + (bitcast<u32>(i32(i.z)) * 0x9e3779b9u);
+    let s1 = s0 + 0x9e3779b9u;
+    let lo = mix(
+        mix(lattice(x, y, s0), lattice(x + 1, y, s0), u.x),
+        mix(lattice(x, y + 1, s0), lattice(x + 1, y + 1, s0), u.x), u.y);
+    let hi = mix(
+        mix(lattice(x, y, s1), lattice(x + 1, y, s1), u.x),
+        mix(lattice(x, y + 1, s1), lattice(x + 1, y + 1, s1), u.x), u.y);
+    return mix(lo, hi, u.z);
+}
+
+fn finish_fbm(p: vec3<f32>, seed: u32) -> f32 {
+    return finish_noise(p, seed) * 0.533
+        + finish_noise(p * 2.03 + 7.1, seed + 1u) * 0.267
+        + finish_noise(p * 4.09 + 3.7, seed + 2u) * 0.133
+        + finish_noise(p * 8.21 + 1.3, seed + 3u) * 0.067;
+}
+
+// How much accent there is at a point, 0..1. `q` is the object's own space at
+// world size, already multiplied by the pattern frequency.
+fn finish_mix(kind: i32, q: vec3<f32>) -> f32 {
+    switch kind {
+        case 1: { // marble: a wave folded by turbulence, thinned into veins
+            let w = q.x * 1.1 + q.y * 0.8 + q.z * 0.5 + finish_fbm(q * 1.1, 11u) * 6.5;
+            let v = 1.0 - abs(sin(w));
+            return clamp(v * v * v + (finish_fbm(q * 2.3, 17u) - 0.5) * 0.25, 0.0, 1.0);
+        }
+        case 2: { // granite: three grain sizes of speckle
+            let coarse = smoothstep(0.52, 0.66, finish_noise(q * 9.0, 23u));
+            let fine = smoothstep(0.60, 0.72, finish_noise(q * 21.0, 29u));
+            return clamp(coarse * 0.75 + fine * 0.5, 0.0, 1.0);
+        }
+        case 3: { // wood: rings about the upright axis, plus long grain
+            let warp = finish_noise(q * vec3<f32>(1.2, 0.35, 1.2), 31u);
+            let r = length(q.xz + vec2<f32>(0.7, 0.3)) * 5.0 + warp * 2.2;
+            let ring = r - floor(r);
+            let grain = finish_noise(q * vec3<f32>(26.0, 1.6, 26.0), 37u);
+            return clamp(smoothstep(0.35, 0.95, ring) * (1.0 - smoothstep(0.95, 1.0, ring)) * 0.85
+                + (grain - 0.5) * 0.4, 0.0, 1.0);
+        }
+        case 4: { // checker; the offset keeps cell walls off flat faces
+            let c = floor(q * 1.25 + vec3<f32>(0.013, 0.017, 0.011));
+            let s = c.x + c.y + c.z;
+            return s - 2.0 * floor(s * 0.5);
+        }
+        case 5: { // sedimentary beds
+            let h = q.y * 2.6 + finish_fbm(q * vec3<f32>(0.9, 0.4, 0.9), 41u) * 1.8;
+            let band = h - floor(h);
+            let bed = smoothstep(0.0, 0.30, band) * (1.0 - smoothstep(0.65, 1.0, band));
+            return clamp(bed * 0.8 + (finish_noise(q * 18.0, 43u) - 0.5) * 0.3, 0.0, 1.0);
+        }
+        case 6: { // mottle
+            return smoothstep(0.36, 0.64, finish_fbm(q * 2.4, 47u));
+        }
+        case 7: {
+            return finish_fbm(q * 0.9, 53u);
+        }
+        default: { return 0.0; }
+    }
+}
+
+struct FinishPoint {
+    color: vec3<f32>,
+    glow: vec3<f32>,
+    // Gradient of the pattern in object space, scaled by bump strength.
+    grad: vec3<f32>,
+};
+
+fn finish_at(f: Finish, p: vec3<f32>, facing: f32) -> FinishPoint {
+    let kind = i32(f.a.w + 0.5);
+    let q = p * (8.0 * f.b.w);
+    let t = finish_mix(kind, q);
+    var out: FinishPoint;
+    out.color = mix(f.a.rgb, f.b.rgb, t);
+    if (kind == 7) {
+        let phase = t * 2.2 + (1.0 - clamp(facing, 0.0, 1.0)) * 1.7;
+        let hue = 0.5 + 0.5 * cos(6.2831853 * (vec3<f32>(phase) + vec3<f32>(0.0, 0.33, 0.67)));
+        out.color = mix(f.b.rgb, f.a.rgb, hue);
+    }
+    out.glow = out.color * f.d.y;
+    out.grad = vec3<f32>(0.0);
+    if (f.d.x > 0.0) {
+        let e = 0.04;
+        for (var i = 0; i < 3; i++) {
+            let axis = vec3<f32>(vec3<i32>(i) == vec3<i32>(0, 1, 2));
+            out.grad += axis * (finish_mix(kind, q + axis * e) - t);
+        }
+        out.grad *= f.d.x * 0.22 / e;
+    }
+    return out;
+}
+
+fn finish_bump(n: vec3<f32>, g: vec3<f32>) -> vec3<f32> {
+    return normalize(n - (g - n * dot(g, n)));
+}
+
+// Which part of the land a finish covers (`Cover` in finish.rs). `c` is
+// (kind, line); steepness and altitude are both 0..1.
+fn finish_cover(c: vec2<f32>, slope: f32, alt: f32) -> f32 {
+    let kind = i32(c.x + 0.5);
+    if (kind == 0) { return 1.0; }
+    let v = select(alt, clamp(slope * 1.8, 0.0, 1.0), kind <= 2);
+    let past = smoothstep(c.y - 0.06, c.y + 0.06, v);
+    return select(1.0 - past, past, kind == 1 || kind == 3);
+}
+// What a finish reflects, in the live view: the sky, a flat stand-in for the
+// ground, and the sun's highlight. trace.wgsl does this properly. Shared by
+// mesh.wgsl and terrain.wgsl; needs finish.wgsl and skyview.wgsl.
+fn finish_shine(f: Finish, color: vec3<f32>, n: vec3<f32>, view: vec3<f32>, sun_dir: vec3<f32>,
+    sun_light: vec3<f32>, lit: f32, ambient: vec3<f32>, table: texture_2d<f32>) -> vec4<f32> {
+    let metallic = f.c.x;
+    let rough = f.c.y;
+    let f0 = mix(vec3<f32>(0.04), color, metallic);
+    let fresnel = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0)
+        * pow(max(1.0 - max(dot(n, view), 0.0), 1e-4), 5.0);
+    let r = reflect(-view, n);
+    let up = vec3<f32>(r.x, max(r.y, 0.02), r.z);
+    let sky = sample_skyview(table, normalize(up), sun_dir) * SKY_EXPOSURE;
+    let ground = vec3<f32>(0.10, 0.10, 0.08) * (sun_light * 0.6 + ambient);
+    let mirror = mix(mix(ground, sky, smoothstep(-0.12, 0.06, r.y)), ambient * 1.6, rough * rough);
+    let h = normalize(sun_dir + view);
+    let gloss = exp2(10.0 * (1.0 - rough)) + 2.0;
+    let spec = pow(max(dot(n, h), 1e-4), gloss) * (gloss + 8.0) * 0.04 * max(dot(n, sun_dir), 0.0) * lit;
+    return vec4<f32>(fresnel * (mirror + sun_light * spec), max(fresnel.r, max(fresnel.g, fresnel.b)));
+}
 // Terrain preview: grid displaced by a heightmap texture in the vertex
 // shader (no CPU remeshing — FSD §6.1), sun lambert + height/slope color
 // ramp. The heightmap holds raw generator output; normalization to [0,1]
@@ -345,8 +895,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let eye = textureLoad(env, vec2<i32>(11, 0), 0);
     let fog = textureLoad(env, vec2<i32>(1, 0), 0);
     let sun_color = textureLoad(env, vec2<i32>(4, 0), 0).rgb;
-    let normal = normalize(in.normal);
-    let ndl = max(dot(normal, normalize(sun.xyz)), 0.0);
+    var normal = normalize(in.normal);
+    let ground = eye.xyz - in.view;
+    let time = textureLoad(env, vec2<i32>(5, 0), 0).x;
     // Layer selection reads the landform slope, not the surface slope.
     let slope = in.macro_slope;
 
@@ -547,6 +1098,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         strand = wet * smoothstep(-WET_BELOW * shore_w, 0.0, above);
     }
 
+    // Wet through. Below the waterline it already was.
+    albedo = albedo * (1.0 - 0.35 * textureLoad(env, vec2<i32>(15, 0), 0).x);
+
+    // The finish the land wears, over however much of it that covers.
+    let finish = Finish(
+        textureLoad(material_tex, vec2<i32>(12, 0), 0),
+        textureLoad(material_tex, vec2<i32>(13, 0), 0),
+        textureLoad(material_tex, vec2<i32>(14, 0), 0),
+        textureLoad(material_tex, vec2<i32>(15, 0), 0),
+    );
+    var worn = 0.0;
+    var worn_color = vec3<f32>(0.0);
+    var glow = vec3<f32>(0.0);
+    if (finish.d.w > 0.5) {
+        worn = finish_cover(textureLoad(material_tex, vec2<i32>(16, 0), 0).xy, slope, land_alt);
+    }
+    if (worn > 0.0) {
+        let pt = finish_at(finish, ground, dot(normal, normalize(in.view)));
+        normal = normalize(mix(normal, finish_bump(normal, pt.grad), worn));
+        worn_color = pt.color;
+        glow = pt.glow * worn;
+        albedo = mix(albedo, pt.color * (1.0 - finish.c.x), worn);
+        strand *= 1.0 - worn;
+    }
+    // Snow falls last and lies on top of everything.
+    let snow = snow_on(env, normal.y, ground);
+    albedo = mix(albedo, SNOW, snow);
+
     // Ambient comes from the *sky*, not from a fraction of the sun.
     //
     // A flat `0.25 * sun_color` was the single worst thing in the picture and
@@ -557,15 +1136,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // so an up-facing surface picks up the blue above it and a wall picks up
     // the band it faces. That one change is what puts blue back in the shadows
     // and lets a warm sun read as warm.
-    let sky_ambient = sky_light(skyview, normal, normalize(sun.xyz)) * AMBIENT;
+    let sky_ambient = air_light(env, skyview, normal, normalize(sun.xyz)) * AMBIENT;
 
     // Cheap occlusion from the erosion filter's own curvature map: a gully
     // floor sees less of the sky than a ridge does. The ridge map is already
     // interpolated across the surface, so this costs one multiply.
     let ao = 1.0 - AO_DEPTH * clamp(-in.ridge, 0.0, 1.0);
 
-    var lit = albedo
-        * (sky_ambient * ao + sun_color * sun.w * ndl * shadow_factor(in.shadow));
+    let ndl = max(dot(normal, normalize(sun.xyz)), 0.0);
+    let sunlit = shadow_factor(in.shadow) * cloud_light(env, ground, time);
+    var lit = albedo * (sky_ambient * ao + sun_color * sun.w * ndl * sunlit);
+    if (worn > 0.0) {
+        let shine = finish_shine(finish, worn_color, normal, normalize(in.view), normalize(sun.xyz),
+            sun_color * sun.w, sunlit, sky_ambient * ao, skyview);
+        lit += (shine.rgb * worn + glow) * (1.0 - snow);
+    }
     // The other half of wetness: a smooth surface, so a specular highlight
     // where the sun bounces off the strand.
     if (strand > 0.0) {
@@ -590,7 +1175,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // failed to.
     let haze = sample_skyview(skyview, -normalize(in.view), normalize(sun.xyz)) * SKY_EXPOSURE;
     let encode = textureLoad(env, vec2<i32>(7, 0), 0).r;
-    return vec4<f32>(present(mix(lit, haze, f), encode), 1.0);
+    return vec4<f32>(present(through_mist(env, mix(lit, haze, f), eye.xyz, ground, time), encode), 1.0);
 }
 
 // Wireframe preview (classic Bryce nav view) — same displacement, flat color.
